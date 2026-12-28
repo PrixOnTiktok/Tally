@@ -28,6 +28,7 @@ using Forms = System.Windows.Forms;
 static class App {
     public static string Home, User;
     public static Engine Log;
+    public static Sync Sync;                                                        // null in a build without google-client.txt
     static Application app; static Screen screen;
 
     [STAThread] static int Main(string[] a) {
@@ -47,14 +48,18 @@ static class App {
                     Log.Shown.Sum(d => d.Answers), Log.Shown.Sum(d => d.Tokens), Log.Unreadable, p.TotalProcessorTime.TotalSeconds, (DateTime.Now - p.StartTime).TotalSeconds, p.PeakWorkingSet64 >> 20);
                 return 0;
             }
+            Sync = Sync.Create(Resource("google-client.txt"), Home, User, () => Log.Complete);
             app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;               // a still page needs no graphics card; saves memory in the tray
             ThreadPool.RegisterWaitForSingleObject(show, (s, t) => app.Dispatcher.BeginInvoke(new Action(Open)), null, -1, false);
+            using (var quit = new EventWaitHandle(false, EventResetMode.AutoReset, name + "-quit"))          // set by TallySetup before it replaces the program
             using (var icon = Resource("tally.ico")) using (var tray = new Forms.NotifyIcon { Icon = new System.Drawing.Icon(icon, Forms.SystemInformation.SmallIconSize), Text = "Tally", Visible = true }) {
                 tray.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) Open(); };
                 tray.ContextMenu = new Forms.ContextMenu(new[] { new Forms.MenuItem("Open Tally", (s, e) => Open()) { DefaultItem = true }, new Forms.MenuItem("Quit", (s, e) => app.Shutdown()) });
+                ThreadPool.RegisterWaitForSingleObject(quit, (s, t) => app.Dispatcher.BeginInvoke(new Action(() => app.Shutdown())), null, -1, true);
                 if (!a.Contains("--tray")) Open();
                 new Thread(Log.Run) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
+                if (Sync != null) Sync.Start();
                 if (a.Contains("--tray")) Later(20, Trim);
                 app.Run();
                 Log.Quit.Set(); tray.Visible = false;
@@ -91,6 +96,7 @@ class Screen {
     readonly Chart chart = new Chart();
     readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
     bool dark, themed;
+    string pick = "all", picks = "";                                                // which PCs the page adds up
 
     T Get<T>(string name) where T : class { return (T)Win.FindName(name); }
 
@@ -105,7 +111,12 @@ class Screen {
         Action changed = () => Win.Dispatcher.BeginInvoke(new Action(Draw));
         App.Log.Changed += changed;
         timer.Tick += (s, e) => Draw(); timer.Start();                              // new day, new theme
-        Win.Closed += (s, e) => { App.Log.Changed -= changed; timer.Stop(); };
+        var sync = App.Sync;
+        if (sync != null) {
+            sync.Changed += changed;
+            Get<Button>("SyncButton").Click += (s, e) => { if (sync.State == "in") sync.AskSignOut(); else if (sync.State == "browser") sync.Cancel(); else sync.AskSignIn(); };
+        }
+        Win.Closed += (s, e) => { App.Log.Changed -= changed; if (sync != null) sync.Changed -= changed; timer.Stop(); };
         Win.SourceInitialized += (s, e) => TitleBar();
         Draw();
     }
@@ -140,7 +151,7 @@ class Screen {
         m = Regex.Replace(Regex.Replace(m, @"-20\d{6}$", ""), @"(\d)-(?=\d)", "$1.").Replace("-", " ").Replace("gpt", "ChatGPT");
         return Regex.Replace(m, @"\b[a-z]", x => x.Value.ToUpper());
     }
-    static string FolderName(string g) { return g.Equals(string.Join("\\", App.User.Split('\\').Take(3)), StringComparison.OrdinalIgnoreCase) ? "Home folder" : g.Split('\\').Last(); }
+    static string FolderName(string g) { return g == "~" || g.Equals(string.Join("\\", App.User.Split('\\').Take(3)), StringComparison.OrdinalIgnoreCase) ? "Home folder" : g.Split('\\').Last(); }
 
     // ---- drawing ----
 
@@ -168,9 +179,33 @@ class Screen {
         bar.Children.Add(back); bar.Children.Add(fill); return bar;
     }
 
+    void DrawSync() {
+        var sync = App.Sync; if (sync == null) return;
+        Get<UIElement>("SyncBox").Visibility = Visibility.Visible;
+        string state = sync.State, note = sync.Note; bool signedIn = state == "in"; var others = sync.Others;
+        Get<Button>("SyncButton").Content = signedIn ? "Sign out" : state == "browser" ? "Cancel" : state == "again" ? "Sign in again" : "Sign in with Google to add up all your PCs";
+        Get<TextBlock>("SyncText").Text = sync.Leaving ? "Signing out\u2026" : state == "browser" ? "Finish signing in in your browser."
+            : signedIn ? (note != "" ? note + "\n" : "") + (sync.Last == default(DateTime) ? "Signed in. Not synced yet." : "Last synced " + When(sync.Last) + ".")
+            : note != "" ? note : "Uploads daily totals (day, model, folder, tokens, answers, cost) and this PC's name to a hidden app folder in your Google Drive, never prompts or answers.";
+        if (!signedIn) pick = "all"; else if (pick != "all" && pick != "this" && !others.Any(d => d.Id == pick)) pick = "all";
+        Get<UIElement>("PickerBox").Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
+        var choices = new[] { new[] { "all", "All PCs", "" }, new[] { "this", "This PC", "" } }.Concat(others.Select(d => new[] { d.Id, d.Name, "synced " + When(d.Updated) })).ToList();
+        string drawn = string.Join("\n", choices.Select(c => string.Join("|", c)));
+        if (drawn == picks) return;                                                  // keeps keyboard focus
+        picks = drawn; var panel = Get<Panel>("Picker"); panel.Children.Clear();
+        foreach (var c in choices) {
+            var id = c[0]; var text = new TextBlock(); text.Inlines.Add(c[1]);
+            if (c[2] != "") text.Inlines.Add(new System.Windows.Documents.Run("   " + c[2]) { FontSize = 12 });
+            var b = new RadioButton { Style = (Style)Win.FindResource("Range"), GroupName = "Pc", Content = text, IsChecked = pick == id };
+            AutomationProperties.SetName(b, c[1] + " " + c[2]);
+            b.Checked += (s, e) => { pick = id; Draw(); }; panel.Children.Add(b);
+        }
+    }
+    static string When(DateTime t) { return t.ToString(t.Date == DateTime.Today ? "h:mm tt" : "MMM d, h:mm tt"); }
+
     void Draw() {
-        Theme();
-        var all = App.Log.Shown; DateTime today = DateTime.Today;
+        Theme(); DrawSync();
+        var all = App.Sync == null ? App.Log.Shown : App.Sync.Days(App.Log.Shown, pick); DateTime today = DateTime.Today;
         Func<DateTime, string> key = d => d.ToString("yyyy-MM-dd");
         Func<string, List<DayTotal>> since = day => all.Where(d => string.CompareOrdinal(d.Day, day) >= 0).ToList();
 

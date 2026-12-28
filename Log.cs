@@ -131,6 +131,8 @@ class Engine {
     // what the screen shows; replaced as a whole, never changed in place
     public volatile DayTotal[] Shown = new DayTotal[0];
     public volatile string Since = "", Progress = "", Problem = "";
+    public volatile DayTotal[] Complete;                                            // totals for sync: null until the first read is through
+    bool starting;
     public DateTime Updated;
     public int Unreadable, Failed;                                                  // lines, and whole files that could not be unpacked
     public event Action Changed = delegate { };
@@ -360,11 +362,12 @@ class Engine {
 
     void Publish() {
         Shown = totals.Select(t => new DayTotal { Day = t.Day, Model = t.Model, Group = t.Group, Tokens = t.Tokens, Answers = t.Answers, Cost = t.Cost }).ToArray();
+        if (!starting) Complete = Shown;
         Updated = DateTime.Now; Changed();
     }
 
     // One full pass: used at start, by --once and by the self-test.
-    public void Once() { Load(); Import(); CheckAll(); }
+    public void Once() { starting = true; Load(); Import(); CheckAll(); starting = false; Complete = Shown; }
 
     // ---- staying up to date ----
 

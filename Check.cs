@@ -3,6 +3,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 static class Check {
@@ -21,6 +25,91 @@ static class Check {
     static string L(string p) { return @"\\?\" + p; }
     static string Sum(Engine e) { return e.Shown.Sum(d => d.Answers) + " answers, " + e.Shown.Sum(d => d.Tokens) + " tokens"; }
     static Engine Read(string home, string user, string cache) { var e = new Engine(home, user, cache); e.Once(); return e; }
+
+    // ---- sync, against a made-up Google: no network ----
+
+    class Cloud {
+        public readonly List<string[]> Files = new List<string[]>();                // id, name, modified, content
+        public int Writes, Requests; public bool Offline, Expired; public string Uploaded = "", Revoked = ""; int clock;
+        public void Put(string name, string content) { Files.Add(new[] { "f" + clock, name, (++clock).ToString("000000"), content }); }
+        static Reply R(string body, int status = 200) { return new Reply { Status = status, Body = body }; }
+        public Reply Send(string method, string url, string token, string type, byte[] body) {
+            Requests++; if (Offline) throw new WebException("offline");
+            var text = body == null ? "" : Encoding.UTF8.GetString(body);
+            if (url.EndsWith("/revoke")) { Revoked = text; return R("{}"); }
+            if (url.EndsWith("/token")) return Expired ? R("{\"error\":\"invalid_grant\"}", 400) : R("{\"access_token\":\"made-up-access\",\"expires_in\":3600,\"refresh_token\":\"made-up-refresh-token\",\"scope\":\"https://www.googleapis.com/auth/drive.appdata\"}");
+            if (token != "made-up-access") return R("", 401);
+            if (method == "POST") { Writes++; Uploaded = text; int a = text.IndexOf("{\"version\""); Put(Regex.Match(text, "tally-[0-9a-f]+\\.json").Value, text.Substring(a, text.LastIndexOf("\r\n--") - a)); return R("{}"); }
+            var id = Regex.Match(url, @"/files/(\w+)").Groups[1].Value; var f = Files.FirstOrDefault(x => x[0] == id);
+            if (method == "PATCH") { Writes++; Uploaded = text; f[2] = (++clock).ToString("000000"); f[3] = text; return R("{}"); }
+            if (f != null) return R(f[3]);
+            var at = Regex.Match(url, @"pageToken=(\d+)"); int i = at.Success ? int.Parse(at.Groups[1].Value) : 0;       // one file per page
+            return R("{\"files\":[" + (i < Files.Count ? "{\"id\":\"" + Files[i][0] + "\",\"name\":\"" + Files[i][1] + "\",\"modifiedTime\":\"" + Files[i][2] + "\"}" : "") + "]"
+                + (i + 1 < Files.Count ? ",\"nextPageToken\":\"" + (i + 1) + "\"" : "") + "}");
+        }
+    }
+    // the browser: comes back to Tally's local address, with the state it was given or a wrong one
+    static Action<string> Browser(bool right) {
+        return url => new Thread(() => {
+            var back = new Uri(Uri.UnescapeDataString(Regex.Match(url, "redirect_uri=([^&]+)").Groups[1].Value));
+            using (var c = new TcpClient()) {
+                c.Connect(back.Host, back.Port);
+                var b = Encoding.ASCII.GetBytes("GET /?state=" + (right ? Regex.Match(url, "&state=([^&]+)").Groups[1].Value : "wrong") + "&code=abc HTTP/1.1\r\n\r\n");
+                c.GetStream().Write(b, 0, b.Length); new StreamReader(c.GetStream()).ReadToEnd();
+            }
+        }).Start();
+    }
+    static DayTotal Day(string group, long tokens) { return new DayTotal { Day = "2026-12-01", Model = "claude-opus-5-6", Group = group, Tokens = tokens, Answers = 1, Cost = 1 }; }
+    static long Total(Sync s, DayTotal[] mine, string pick = "all") { return s.Days(mine, pick).Sum(d => d.Tokens); }
+
+    static void Syncing() {
+        string root = Path.Combine(Path.GetTempPath(), "tally-check-" + Guid.NewGuid().ToString("N"));
+        var cloud = new Cloud();
+        DayTotal[] one = { Day(@"C:\Users\zed-person", 100), Day(@"C--Users-zed-person-x", 1) }, two = { Day(@"D:\Code", 20) }, ready = null;
+        Func<string, string, Func<DayTotal[]>, Sync> make = (folder, pc, local) => new Sync(Path.Combine(root, folder), @"C:\Users\zed-person", "id", "secret", pc, cloud.Send, local, Browser(true));
+        try {
+            var a = make("a", "PC-A", () => ready);
+            a.Cycle(); Is("signed out: no request at all", cloud.Requests, 0);
+            var wrong = new Sync(Path.Combine(root, "w"), @"C:\Users\zed-person", "id", "secret", "PC-W", cloud.Send, () => one, Browser(false)) { Patience = TimeSpan.FromSeconds(1) };
+            wrong.SignIn(); Is("a wrong state is rejected", wrong.State + " " + cloud.Requests, "out 0");
+            a.SignIn(); Is("sign in", a.State + a.Note, "in");
+            var token = File.ReadAllBytes(Path.Combine(root, @"a\google-token.bin"));
+            Is("the token file does not hold the plain token", Encoding.UTF8.GetString(token).Contains("made-up-refresh"), false);
+            a.Cycle(); Is("nothing is uploaded before the first read is complete", cloud.Writes, 0);
+            ready = one; a.Cycle(); a.Cycle();
+            Is("uploaded once, unchanged totals not again", cloud.Writes, 1);
+            Is("no user name in the upload", cloud.Uploaded.Contains("zed-person"), false);
+            var b = make("b", "PC-B", () => two); b.SignIn(); b.Cycle(); a.Cycle();
+            Is("two PCs add up, own file not twice", Total(a, one) + " " + Total(b, two) + " " + a.Others.Length, "121 121 1");
+            Is("this PC or the other one alone", Total(a, one, "this") + " " + Total(a, one, a.Others[0].Id), "101 20");
+            one = new[] { Day(@"C:\Users\zed-person", 200) }; ready = one; a.Cycle();
+            Is("changed totals replace the own file", cloud.Writes + " " + cloud.Files.Count, "3 2");
+
+            var own = cloud.Files.First(f => f[3].Contains("PC-A"));
+            cloud.Put(own[1], own[3]); a.Cycle(); b.Cycle();
+            Is("a doubled file of one PC counts once and no third is made", cloud.Files.Count + " " + Total(b, two), "3 220");
+            cloud.Put("tally-bad.json", "{not json");
+            cloud.Put("tally-neg.json", cloud.Files[1][3].Replace("\"2026-12-01\"", "\"yesterday\""));
+            cloud.Put("tally-new.json", "{\"version\":2}");
+            a.Cycle();
+            Is("damaged and newer files are skipped", Total(a, one) + " " + a.Note.Contains("newer"), "220 True");
+
+            cloud.Offline = true; var again = make("a", "PC-A", () => one); again.Cycle();
+            Is("offline uses the cache", again.State + " " + Total(again, one) + " " + again.Note.StartsWith("Offline"), "in 220 True");
+            cloud.Offline = false; cloud.Expired = true; var old = make("a", "PC-A", () => one); old.Cycle();
+            Is("invalid_grant: sign in again, only this PC shown", old.State + " " + Total(old, one) + " " + File.Exists(Path.Combine(root, @"a\google-token.bin")), "again 200 False");
+            Is("and that is remembered", make("a", "PC-A", () => one).State, "again");
+            Is("no token in the error text", old.Note.Contains("made-up"), false);
+            cloud.Expired = false; b.SignOut();
+            Is("sign out revokes and removes token and other PCs", b.State + " " + cloud.Revoked + " " + Total(b, two) + " " + Directory.GetFiles(Path.Combine(root, "b")).Length, "out token=made-up-refresh-token 20 1");
+            var id = File.ReadAllLines(Path.Combine(root, @"b\device.txt"))[1]; var moved = make("b", "PC-C", () => two); moved.SignIn(); moved.Cycle();
+            Is("a folder copied to another PC gets its own id", File.ReadAllLines(Path.Combine(root, @"b\device.txt"))[1] != id, true);
+
+            var engine = new Engine(Path.Combine(root, "e"), Path.Combine(root, "nobody"), Path.Combine(root, "none"));
+            var before = engine.Complete; engine.Once();
+            Is("totals are offered for sync only after the first read", (before == null) + " " + (engine.Complete != null), "True True");
+        } finally { try { Directory.Delete(root, true); } catch (IOException) { } }
+    }
 
     public static int Run() {
         string root = Path.Combine(Path.GetTempPath(), "tally-check-" + Guid.NewGuid().ToString("N")), home = root + @"\home", user = root + @"\user", cache = root + @"\cache";
@@ -106,6 +195,7 @@ static class Check {
             Is("and nothing is lost by it", Sum(Read(home, user, cache)), "16 answers, 1882 tokens");
         } catch (Exception x) { failed++; Console.WriteLine("FAIL  " + x); }
         finally { try { Directory.Delete(L(root), true); } catch (IOException) { } }
+        try { Syncing(); } catch (Exception x) { failed++; Console.WriteLine("FAIL  " + x); }
         Console.WriteLine(failed == 0 ? "All good." : failed + " failed."); return failed == 0 ? 0 : 1;
     }
 }
