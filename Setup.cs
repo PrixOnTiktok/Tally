@@ -13,7 +13,7 @@ using Microsoft.Win32;
 #if SETUP
 [assembly: System.Reflection.AssemblyTitle("Tally Setup")]
 [assembly: System.Reflection.AssemblyProduct("Tally")]
-[assembly: System.Reflection.AssemblyVersion("2.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.2.0.0")]
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 #endif
 

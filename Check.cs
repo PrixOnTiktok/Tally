@@ -31,14 +31,16 @@ static class Check {
 
     class Cloud {
         public readonly List<string[]> Files = new List<string[]>();                // id, name, modified, content
-        public int Writes, Requests; public bool Offline, Expired; public string Uploaded = ""; int clock;
+        public int Writes, Requests; public bool Offline, Expired; public string Uploaded = "", Photo = "https://lh3.googleusercontent.com/a/x=s64"; int clock;
         public void Put(string name, string content) { Files.Add(new[] { "f" + clock, name, (++clock).ToString("000000"), content }); }
         static Reply R(string body, int status = 200) { return new Reply { Status = status, Body = body }; }
         public Reply Send(string method, string url, string token, string type, byte[] body) {
             Requests++; if (Offline) throw new WebException("offline");
             var text = body == null ? "" : Encoding.UTF8.GetString(body);
             if (url.EndsWith("/token")) return Expired ? R("{\"error\":\"invalid_grant\"}", 400) : R("{\"access_token\":\"made-up-access\",\"expires_in\":3600,\"refresh_token\":\"made-up-refresh-token\",\"scope\":\"https://www.googleapis.com/auth/drive.appdata\"}");
+            if (url.StartsWith("https://lh3.googleusercontent.com/")) return new Reply { Status = token == null ? 200 : 400, Bytes = new byte[] { 1, 2, 3 } };
             if (token != "made-up-access") return R("", 401);
+            if (url.Contains("/about?")) return R("{\"user\":{\"displayName\":\"Sam Sample\",\"emailAddress\":\"sam@example.com\",\"photoLink\":\"" + Photo + "\"}}");
             if (method == "POST") { Writes++; Uploaded = text; int a = text.IndexOf("{\"version\""); Put(Regex.Match(text, "tally-[0-9a-f]+\\.json").Value, text.Substring(a, text.LastIndexOf("\r\n--") - a)); return R("{}"); }
             var id = Regex.Match(url, @"/files/(\w+)").Groups[1].Value; var f = Files.FirstOrDefault(x => x[0] == id);
             if (method == "PATCH") { Writes++; Uploaded = text; f[2] = (++clock).ToString("000000"); f[3] = text; return R("{}"); }
@@ -78,8 +80,10 @@ static class Check {
             a.Cycle(); Is("nothing is uploaded before the first read is complete", cloud.Writes, 0);
             ready = one; a.Cycle(); a.Cycle();
             Is("uploaded once, unchanged totals not again", cloud.Writes, 1);
+            Is("account name, address and picture", a.Who.Name + " " + a.Who.Email + " " + a.Who.Photo.Length, "Sam Sample sam@example.com 3");
             Is("no user name in the upload", cloud.Uploaded.Contains("zed-person"), false);
-            var b = make("b", "PC-B", () => two); b.SignIn(); b.Cycle(); a.Cycle();
+            cloud.Photo = "https://example.com/x"; var b = make("b", "PC-B", () => two); b.SignIn(); b.Cycle(); a.Cycle();
+            Is("a picture from elsewhere is not fetched", b.Who.Name + " " + (b.Who.Photo == null), "Sam Sample True");
             Is("two PCs add up, own file not twice", Total(a, one) + " " + Total(b, two) + " " + a.Others.Length, "121 121 1");
             Is("this PC or the other one alone", Total(a, one, "this") + " " + Total(a, one, a.Others[0].Id), "101 20");
             one = new[] { Day(@"C:\Users\zed-person", 200) }; ready = one; a.Cycle();
@@ -95,7 +99,7 @@ static class Check {
             Is("damaged and newer files are skipped", Total(a, one) + " " + a.Note.Contains("newer"), "220 True");
 
             cloud.Offline = true; var again = make("a", "PC-A", () => one); again.Cycle();
-            Is("offline uses the cache", again.State + " " + Total(again, one) + " " + again.Note.StartsWith("Offline"), "in 220 True");
+            Is("offline uses the cache", again.State + " " + again.Who.Name + " " + Total(again, one) + " " + again.Note.StartsWith("Offline"), "in Sam Sample 220 True");
             cloud.Offline = false; cloud.Expired = true; var old = make("a", "PC-A", () => one); old.Cycle();
             Is("invalid_grant: sign in again, only this PC shown", old.State + " " + Total(old, one) + " " + File.Exists(Path.Combine(root, @"a\google-token.bin")), "again 200 False");
             Is("and that is remembered", make("a", "PC-A", () => one).State, "again");

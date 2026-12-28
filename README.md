@@ -17,13 +17,15 @@ sessions still on it, and logs new usage from then on. A PC that never used eith
 **Use.** Start `Tally.exe`. Closing the window keeps it running next to the clock, where it logs new usage; "Quit" is in the menu of the icon there.
 "Start with Windows" is off by default. As long as it is off, new sessions deleted while Tally is not running are missed.
 
-**All your PCs (optional).** Sign in with Google on each PC and the page adds them up; a picker shows all PCs, this PC or one of the others.
+**All your PCs (optional).** Click "Sign in" at the top right on each PC and the page adds them up; a picker shows all PCs, this PC or one of the others.
+Your name and picture then open the account menu: your PCs, "Sync now" and "Sign out".
 The button is only there in a program built with a Google client id (see Build).
 
 - *What is uploaded:* one file per PC with a random device id, the PC's name, the time, and per day, model and project folder the tokens,
   answers and estimated cost. Folder names are the first three levels of the path, with your home folder written as `~`; folder names
   themselves are uploaded as they are. Never prompts, answers, session ids or log lines.
 - *Where:* the hidden app data folder of your own Google Drive. Tally asks only for that folder and cannot see your files.
+  From Google it also reads your name, email address and picture, to show them in the account menu. They stay on your PC.
 - *When:* after the first read is complete, then every 5 minutes while Tally runs, only if the totals changed. Signed out, Tally makes no network request.
 - *Sign out:* "Sign out" deletes the saved sign-in and the other PCs' numbers from this PC only; your other PCs stay signed in. This PC's file stays in
   your Drive. To cancel Tally's access everywhere, remove it at myaccount.google.com/connections.

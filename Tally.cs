@@ -11,6 +11,8 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
@@ -21,7 +23,7 @@ using Forms = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Tally")]
 [assembly: System.Reflection.AssemblyProduct("Tally")]
-[assembly: System.Reflection.AssemblyVersion("2.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.2.0.0")]
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]    // without it, paths of 260 characters and more are skipped silently
 
@@ -50,7 +52,6 @@ static class App {
             }
             Sync = Sync.Create(Resource("google-client.txt"), Home, User, () => Log.Complete);
             app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;               // a still page needs no graphics card; saves memory in the tray
             ThreadPool.RegisterWaitForSingleObject(show, (s, t) => app.Dispatcher.BeginInvoke(new Action(Open)), null, -1, false);
             using (var quit = new EventWaitHandle(false, EventResetMode.AutoReset, name + "-quit"))          // set by TallySetup before it replaces the program
             using (var icon = Resource("tally.ico")) using (var tray = new Forms.NotifyIcon { Icon = new System.Drawing.Icon(icon, Forms.SystemInformation.SmallIconSize), Text = "Tally", Visible = true }) {
@@ -70,7 +71,10 @@ static class App {
     public static Stream Resource(string name) { return typeof(App).Assembly.GetManifestResourceStream(name); }
 
     static void Open() {
-        if (screen == null) { screen = new Screen(); screen.Win.Closed += (s, e) => { screen = null; Later(2, Trim); }; screen.Win.Show(); }
+        if (screen == null) {
+            RenderOptions.ProcessRenderMode = RenderMode.Default;                    // the graphics card draws while the window is open; in the tray it is let go
+            screen = new Screen(); screen.Win.Closed += (s, e) => { screen = null; RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly; Later(2, Trim); }; screen.Win.Show();
+        }
         if (screen.Win.WindowState == WindowState.Minimized) screen.Win.WindowState = WindowState.Normal;
         screen.Win.Activate();
     }
@@ -96,7 +100,7 @@ class Screen {
     readonly Chart chart = new Chart();
     readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
     bool dark, themed;
-    string pick = "all", picks = "";                                                // which PCs the page adds up
+    string pick = "all", picks = ""; object shown; bool queued;                                                // which PCs the page adds up
 
     T Get<T>(string name) where T : class { return (T)Win.FindName(name); }
 
@@ -108,17 +112,35 @@ class Screen {
         foreach (var n in new[] { "Today", "Week", "Month", "All" }) Get<RadioButton>(n).Checked += (s, e) => Draw();
 
         var auto = Get<CheckBox>("AutoStart"); auto.IsChecked = App.AutoStart; RoutedEventHandler flip = (s, e) => { App.AutoStart = auto.IsChecked == true; Draw(); }; auto.Checked += flip; auto.Unchecked += flip;
-        Action changed = () => Win.Dispatcher.BeginInvoke(new Action(Draw));
+        Action changed = () => { if (queued) return; queued = true; Win.Dispatcher.BeginInvoke(new Action(() => { queued = false; Draw(); }), DispatcherPriority.Background); };   // scrolling goes first
+        Scrolling(Get<ScrollViewer>("Page"));
         App.Log.Changed += changed;
         timer.Tick += (s, e) => Draw(); timer.Start();                              // new day, new theme
         var sync = App.Sync;
         if (sync != null) {
             sync.Changed += changed;
-            Get<Button>("SyncButton").Click += (s, e) => { if (sync.State == "in") sync.AskSignOut(); else if (sync.State == "browser") sync.Cancel(); else sync.AskSignIn(); };
+            var menu = Get<Popup>("AccountMenu"); Get<UIElement>("AccountButton").Visibility = Visibility.Visible;
+            menu.CustomPopupPlacementCallback = (popup, target, offset) => new[] { new CustomPopupPlacement(new Point(target.Width - popup.Width, target.Height + 6), PopupPrimaryAxis.None) };
+            menu.Opened += (s, e) => Get<Button>("AccountMain").Focus();
+            menu.KeyDown += (s, e) => { if (e.Key == Key.Escape) { menu.IsOpen = false; Get<ToggleButton>("AccountButton").Focus(); } };
+            Get<Button>("AccountMain").Click += (s, e) => { if (sync.State == "in") sync.Now(); else if (sync.State == "browser") sync.Cancel(); else sync.AskSignIn(); };
+            Get<Button>("AccountManage").Click += (s, e) => { menu.IsOpen = false; Process.Start("https://myaccount.google.com/"); };
+            Get<Button>("AccountOut").Click += (s, e) => { menu.IsOpen = false; sync.AskSignOut(); };
         }
         Win.Closed += (s, e) => { App.Log.Changed -= changed; if (sync != null) sync.Changed -= changed; timer.Stop(); };
         Win.SourceInitialized += (s, e) => TitleBar();
         Draw();
+    }
+
+    // WPF scrolls a whole step for every wheel message, and a trackpad sends dozens of tiny ones. Here the page moves as far as the message says.
+    static void Scrolling(ScrollViewer page) {
+        double goal = double.NaN;                                                    // steps that arrive before the page has moved add up
+        page.ScrollChanged += (s, e) => goal = double.NaN;
+        page.PreviewMouseWheel += (s, e) => {
+            int lines = SystemParameters.WheelScrollLines; e.Handled = true;
+            goal = Math.Max(0, Math.Min(page.ScrollableHeight, (double.IsNaN(goal) ? page.VerticalOffset : goal) - e.Delta / 120.0 * (lines < 0 ? page.ViewportHeight : lines * 32)));
+            page.ScrollToVerticalOffset(goal);
+        };
     }
 
     // ---- colors ----
@@ -179,25 +201,58 @@ class Screen {
         bar.Children.Add(back); bar.Children.Add(fill); return bar;
     }
 
+    // The picture of the account in a circle, or its first letter.
+    FrameworkElement Avatar(Account who, double size) {
+        try {
+            if (who.Photo != null) {
+                var i = new BitmapImage(); i.BeginInit(); i.CacheOption = BitmapCacheOption.OnLoad; i.DecodePixelWidth = 128; i.StreamSource = new MemoryStream(who.Photo); i.EndInit(); i.Freeze();
+                var photo = new ImageBrush(i) { Stretch = Stretch.UniformToFill }; RenderOptions.SetBitmapScalingMode(photo, BitmapScalingMode.HighQuality);
+                return new System.Windows.Shapes.Ellipse { Width = size, Height = size, Fill = photo };
+            }
+        } catch (NotSupportedException) { } catch (IOException) { } catch (ArgumentException) { } catch (COMException) { }     // not a picture Windows can read
+        var letter = new TextBlock { Text = who.Name.Substring(0, 1).ToUpper(), FontSize = size * .45, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        return new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size / 2), Background = new SolidColorBrush(Color.FromRgb(0x2f, 0x6f, 0xb3)), Child = letter };
+    }
+
     void DrawSync() {
         var sync = App.Sync; if (sync == null) return;
-        Get<UIElement>("SyncBox").Visibility = Visibility.Visible;
         string state = sync.State, note = sync.Note; bool signedIn = state == "in"; var others = sync.Others;
-        Get<Button>("SyncButton").Content = signedIn ? "Sign out" : state == "browser" ? "Cancel" : state == "again" ? "Sign in again" : "Sign in with Google to add up all your PCs";
-        Get<TextBlock>("SyncText").Text = sync.Leaving ? "Signing out\u2026" : state == "browser" ? "Finish signing in in your browser."
-            : signedIn ? (note != "" ? note + "\n" : "") + (sync.Last == default(DateTime) ? "Signed in. Not synced yet." : "Last synced " + When(sync.Last) + ".")
-            : note != "" ? note : "Uploads daily totals (day, model, folder, tokens, answers, cost) and this PC's name to a hidden app folder in your Google Drive, never prompts or answers.";
+        var who = signedIn ? sync.Who ?? new Account { Name = "Google account", Email = "" } : null;
+        string word = sync.Leaving ? "Signing out\u2026" : signedIn ? who.Name : state == "browser" ? "Signing in\u2026" : state == "again" ? "Sign in again" : "Sign in";
+        object now = signedIn && sync.Who != null ? (object)sync.Who : word;
+        if (!now.Equals(shown)) {
+            shown = now; var face = new StackPanel { Orientation = Orientation.Horizontal };
+            if (signedIn) { var a = Avatar(who, 28); a.Margin = new Thickness(0, 0, 9, 0); face.Children.Add(a); }
+            face.Children.Add(new TextBlock { Text = word, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 200, TextTrimming = TextTrimming.CharacterEllipsis });
+            var button = Get<ToggleButton>("AccountButton"); button.Content = face; button.Padding = signedIn ? new Thickness(5, 4, 14, 4) : new Thickness(14, 7, 14, 7);
+            AutomationProperties.SetName(button, signedIn ? "Account: " + word : word);
+            Get<ContentControl>("AccountPicture").Content = signedIn ? Avatar(who, 52) : null;
+        }
+        Action<string, bool> show = (name, yes) => Get<UIElement>(name).Visibility = yes ? Visibility.Visible : Visibility.Collapsed;
+        show("AccountPicture", signedIn); show("AccountEmail", signedIn && who.Email != ""); show("AccountPcs", signedIn); show("AccountManage", signedIn); show("AccountOut", signedIn);
+        Get<TextBlock>("AccountName").Text = signedIn ? who.Name : "Add up all your PCs"; Get<TextBlock>("AccountEmail").Text = signedIn ? who.Email : "";
+        Get<TextBlock>("AccountText").Text = state == "browser" ? "Finish signing in in your browser."
+            : signedIn ? (note != "" ? note + "\n" : "") + (sync.Last == default(DateTime) ? "Not synced yet." : "Last synced " + When(sync.Last) + ".")
+            : (note != "" ? note + "\n\n" : "") + "Sign in on each PC to see your total. Tally uploads daily totals (day, model, folder, tokens, answers, cost) and this PC's name to a hidden app folder in your Google Drive, never prompts or answers.";
+        var main = Get<Button>("AccountMain"); main.Content = signedIn ? (sync.Busy ? "Syncing\u2026" : "Sync now") : state == "browser" ? "Cancel" : "Continue with Google"; main.IsEnabled = !(signedIn && sync.Busy);
+
         if (!signedIn) pick = "all"; else if (pick != "all" && pick != "this" && !others.Any(d => d.Id == pick)) pick = "all";
-        Get<UIElement>("PickerBox").Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
-        var choices = new[] { new[] { "all", "All PCs", "" }, new[] { "this", "This PC", "" } }.Concat(others.Select(d => new[] { d.Id, d.Name, "updated " + When(d.Updated) })).ToList();
+        show("PickerBox", signedIn && others.Length > 0);
+        var pcs = Get<Panel>("AccountPcs"); pcs.Children.Clear();
+        if (signedIn) {
+            Action<string, string, long> pc = (name, when, tokens) => {
+                var row = new DockPanel { Margin = new Thickness(0, 10, 0, 0) }; var count = Label(Big(tokens), "Small"); count.VerticalAlignment = VerticalAlignment.Center; DockPanel.SetDock(count, Dock.Right); row.Children.Add(count);
+                var text = new StackPanel(); text.Children.Add(new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis }); text.Children.Add(Label(when, "Small", 13)); row.Children.Add(text); pcs.Children.Add(row);
+            };
+            pc(Environment.MachineName, "This PC", App.Log.Shown.Sum(d => d.Tokens));
+            foreach (var d in others) pc(d.Name, "Updated " + When(d.Updated), d.Days.Sum(x => x.Tokens));
+        }
+        var choices = new[] { new[] { "all", "All PCs" }, new[] { "this", "This PC" } }.Concat(others.Select(d => new[] { d.Id, d.Name })).ToList();
         string drawn = string.Join("\n", choices.Select(c => string.Join("|", c)));
         if (drawn == picks) return;                                                  // keeps keyboard focus
         picks = drawn; var panel = Get<Panel>("Picker"); panel.Children.Clear();
         foreach (var c in choices) {
-            var id = c[0]; var text = new TextBlock(); text.Inlines.Add(c[1]);
-            if (c[2] != "") text.Inlines.Add(new System.Windows.Documents.Run("   " + c[2]) { FontSize = 12 });
-            var b = new RadioButton { Style = (Style)Win.FindResource("Range"), GroupName = "Pc", Content = text, IsChecked = pick == id };
-            AutomationProperties.SetName(b, c[1] + " " + c[2]);
+            var id = c[0]; var b = new RadioButton { Style = (Style)Win.FindResource("Range"), GroupName = "Pc", Content = c[1], IsChecked = pick == id };
             b.Checked += (s, e) => { pick = id; Draw(); }; panel.Children.Add(b);
         }
     }
@@ -238,7 +293,7 @@ class Screen {
         var inRange = since(picked.From);
         List("Models", "Models", inRange, d => d.Model, false); List("Projects", "Project folders", inRange, d => d.Group, true);
 
-        Get<TextBlock>("Status").Text = App.Log.Progress != "" ? App.Log.Progress : App.Log.Updated == default(DateTime) ? "Checking for new usage…" : "Up to date, " + App.Log.Updated.ToString("h:mm tt");
+        Get<TextBlock>("Status").Text = App.Log.Progress != "" ? App.Log.Progress : App.Log.Updated == default(DateTime) ? "Checking for new usage…" : "Up to date, " + App.Log.Updated.ToString("h:mm tt") + (App.Sync != null && App.Sync.State == "in" && App.Sync.Note != "" ? " (sync has a problem)" : "");
         string problem = App.Log.Problem != "" ? App.Log.Problem : App.Log.Failed > 0 ? "Codex sessions that could not be unpacked: " + App.Log.Failed + ". Their usage is missing here. Tally tries again every hour." : "";
         Get<TextBlock>("Problem").Text = problem; Get<UIElement>("ProblemBox").Visibility = problem == "" ? Visibility.Collapsed : Visibility.Visible;
         Get<TextBlock>("AutoStartNote").Text = App.AutoStart ? "On: Tally waits next to the clock and logs all day, so sessions you delete later are counted."
@@ -264,49 +319,65 @@ class Screen {
     }
 }
 
-// Bars by day, drawn directly: no element per bar.
+// Bars by day, drawn directly: no element per bar. Three layers, so that moving the mouse redraws only the bar under it and its label.
 class Chart : FrameworkElement {
     public class Bar { public DateTime Day; public long Tokens; public string Text; }
-    List<Bar> bars = new List<Bar>(); int hover = -1;
+    List<Bar> bars = new List<Bar>(); int hover = -1; double top;
+    readonly DrawingVisual all = new DrawingVisual(), one = new DrawingVisual();
     const double Left = 58, Bottom = 26, Top = 8;
-    public void Show(List<Bar> b) { bars = b; hover = -1; InvalidateVisual(); }
+    public Chart() { AddVisualChild(all); AddVisualChild(one); }
+    protected override int VisualChildrenCount { get { return 2; } }
+    protected override Visual GetVisualChild(int i) { return i == 0 ? all : one; }
+    public void Show(List<Bar> b) { bars = b; InvalidateVisual(); }
     double Step { get { return Math.Max(1, (ActualWidth - Left) / Math.Max(1, bars.Count)); } }
+    double Thick { get { return Math.Min(24, Step - (Step > 6 ? 2 : Step > 3 ? 1 : 0)); } }
 
-    protected override void OnMouseMove(System.Windows.Input.MouseEventArgs e) {
-        double x = e.GetPosition(this).X; int i = x < Left ? -1 : (int)((x - Left) / Step); if (i >= bars.Count) i = -1;
-        if (i != hover) { hover = i; InvalidateVisual(); }
+    protected override void OnMouseMove(MouseEventArgs e) { double x = e.GetPosition(this).X; int i = x < Left ? -1 : (int)((x - Left) / Step); Hover(i >= bars.Count ? -1 : i); }
+    protected override void OnMouseLeave(MouseEventArgs e) { Hover(-1); }
+    void Hover(int i) { if (i != hover) { hover = i; Mark(); } }
+
+    Geometry Shape(IEnumerable<int> which) {                                         // bars with round tops
+        double h = ActualHeight - Bottom, thick = Thick; var shape = new StreamGeometry();
+        using (var g = shape.Open()) foreach (int i in which) {
+            if (bars[i].Tokens <= 0) continue;
+            double x = Left + i * Step + (Step - thick) / 2, high = Math.Max(2, bars[i].Tokens / top * (h - Top)), r = Math.Min(4, Math.Min(high, thick / 2)); var round = new Size(r, r);
+            g.BeginFigure(new Point(x, h), true, true); g.LineTo(new Point(x, h - high + r), false, false); g.ArcTo(new Point(x + r, h - high), round, 0, false, SweepDirection.Clockwise, false, false);
+            g.LineTo(new Point(x + thick - r, h - high), false, false); g.ArcTo(new Point(x + thick, h - high + r), round, 0, false, SweepDirection.Clockwise, false, false); g.LineTo(new Point(x + thick, h), false, false);
+        }
+        shape.Freeze(); return shape;
     }
-    protected override void OnMouseLeave(System.Windows.Input.MouseEventArgs e) { hover = -1; InvalidateVisual(); }
+    void Mark() {
+        bool on = hover >= 0 && hover < bars.Count && top > 0; all.Opacity = on ? .45 : 1;
+        using (var g = one.RenderOpen()) {
+            if (!on) return;
+            g.DrawGeometry((Brush)FindResource("Accent"), null, Shape(new[] { hover }));
+            var t = Words(bars[hover].Text, 14, "Ink"); double bw = t.Width + 24, bh = t.Height + 16, x = Left + (hover + .5) * Step; x = x + 14 + bw > ActualWidth ? x - 14 - bw : x + 14;
+            g.DrawRoundedRectangle((Brush)FindResource("Card"), new Pen((Brush)FindResource("Off"), 1), new Rect(x, 4, bw, bh), 8, 8); g.DrawText(t, new Point(x + 12, 12));
+        }
+    }
 
     FormattedText Words(string s, double size, string color) {
         return new FormattedText(s, CultureInfo.CurrentCulture, FlowDirection.LeftToRight, new Typeface("Segoe UI"), size, (Brush)FindResource(color), VisualTreeHelper.GetDpi(this).PixelsPerDip);
     }
     protected override void OnRender(DrawingContext g) {
         double w = ActualWidth, h = ActualHeight - Bottom; g.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, w, ActualHeight));
-        double max = bars.Count == 0 ? 0 : bars.Max(b => b.Tokens); if (max == 0) return;
+        double max = bars.Count == 0 ? 0 : bars.Max(b => b.Tokens); top = 0;
+        if (max == 0) { using (all.RenderOpen()) { } Mark(); return; }
         double unit = Math.Pow(10, Math.Floor(Math.Log10(max / 3))); unit = new[] { 1, 2, 2.5, 5, 10 }.Select(m => m * unit).First(u => u * 3 >= max * .999 || u * 4 >= max);
-        double top = Math.Ceiling(max / unit) * unit; Func<double, double> y = v => h - v / top * (h - Top);
+        top = Math.Ceiling(max / unit) * unit; Func<double, double> y = v => h - v / top * (h - Top);
         var line = new Pen((Brush)FindResource("Line"), 1);
         for (double v = 0; v <= top * 1.001; v += unit) {
             double at = Math.Round(y(v)) + .5; g.DrawLine(line, new Point(Left, at), new Point(w, at));
             var t = Words(v == 0 ? "0" : v >= 1e9 ? v / 1e9 + "B" : v >= 1e6 ? v / 1e6 + "M" : v.ToString("N0"), 13, "Dim"); g.DrawText(t, new Point(Left - 12 - t.Width, at - t.Height / 2));
         }
-        var accent = (Brush)FindResource("Accent"); double gap = Step > 6 ? 2 : Step > 3 ? 1 : 0, thick = Math.Min(24, Step - gap), before = double.MinValue;
+        using (var b = all.RenderOpen()) b.DrawGeometry((Brush)FindResource("Accent"), null, Shape(Enumerable.Range(0, bars.Count)));
+        double before = double.MinValue;
         for (int i = 0; i < bars.Count; i++) {
-            var b = bars[i]; double x = Left + i * Step + (Step - thick) / 2;
-            if (b.Tokens > 0) {
-                double high = Math.Max(2, h - y(b.Tokens)), round = Math.Min(4, Math.Min(high, thick / 2)); g.PushOpacity(hover < 0 || hover == i ? 1 : .45);
-                g.PushClip(new RectangleGeometry(new Rect(x, h - high, thick, high))); g.DrawRoundedRectangle(accent, null, new Rect(x, h - high, thick, high + round), round, round); g.Pop(); g.Pop();
-            }
-            bool label = bars.Count <= 45 ? (bars.Count - 1 - i) % 7 == 0 : b.Day.Day == 1;
-            if (label) {
-                var t = Words(b.Day.ToString(bars.Count <= 45 ? "MMM d" : b.Day.Month == 1 ? "MMM yyyy" : "MMM"), 13, "Dim"); double tx = Math.Max(Left, Math.Min(w - t.Width, x + thick / 2 - t.Width / 2));
-                if (tx > before + 10) { g.DrawText(t, new Point(tx, h + 7)); before = tx + t.Width; }
-            }
+            var day = bars[i].Day;
+            if (bars.Count <= 45 ? (bars.Count - 1 - i) % 7 != 0 : day.Day != 1) continue;
+            var t = Words(day.ToString(bars.Count <= 45 ? "MMM d" : day.Month == 1 ? "MMM yyyy" : "MMM"), 13, "Dim"); double tx = Math.Max(Left, Math.Min(w - t.Width, Left + (i + .5) * Step - t.Width / 2));
+            if (tx > before + 10) { g.DrawText(t, new Point(tx, h + 7)); before = tx + t.Width; }
         }
-        if (hover >= 0 && hover < bars.Count) {
-            var t = Words(bars[hover].Text, 14, "Ink"); double bw = t.Width + 24, bh = t.Height + 16, x = Left + (hover + .5) * Step; x = x + 14 + bw > w ? x - 14 - bw : x + 14;
-            g.DrawRoundedRectangle((Brush)FindResource("Card"), new Pen((Brush)FindResource("Off"), 1), new Rect(x, 4, bw, bh), 8, 8); g.DrawText(t, new Point(x + 12, 12));
-        }
+        Mark();
     }
 }

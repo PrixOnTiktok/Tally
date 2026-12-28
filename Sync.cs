@@ -15,11 +15,14 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using Json = System.Collections.Generic.Dictionary<string, object>;
 
-class Reply { public int Status; public string Body; }
+class Reply { public int Status; public string Body; public byte[] Bytes; }
 delegate Reply Send(string method, string url, string token, string type, byte[] body);
 
 // What one PC uploaded. Text is the file as downloaded, kept for offline.
 class Device { public string Id, Name, Modified, Text; public DateTime Updated; public DayTotal[] Days; }
+
+// Whose Google account it is, for the account button. Photo is null when there is none.
+class Account { public string Name, Email; public byte[] Photo; }
 
 class Sync {
     const string Scope = "https://www.googleapis.com/auth/drive.appdata", Files = "https://www.googleapis.com/drive/v3/files",
@@ -34,7 +37,9 @@ class Sync {
     public volatile string State = "out";                                           // out, again, browser, in
     public volatile string Note = "";
     public volatile Device[] Others = new Device[0];
-    public DateTime Last;
+    public volatile Account Who;
+    public volatile bool Busy;
+    public DateTime Last; DateTime asked;
     volatile bool wantIn, wantOut, cancel;
     public bool Leaving { get { return wantOut; } }
     public event Action Changed = delegate { };
@@ -64,11 +69,12 @@ class Sync {
     public void AskSignIn() { cancel = false; wantIn = true; wake.Set(); }
     public void AskSignOut() { wantOut = true; wake.Set(); Changed(); }
     public void Cancel() { cancel = true; }
+    public void Now() { wake.Set(); }
     void Run() {
         while (true) {
             try {
                 if (wantOut) SignOut(); else if (wantIn) { wantIn = false; SignIn(); }
-                if (State == "in") Cycle();
+                if (State == "in") { Busy = true; Changed(); try { Cycle(); } finally { Busy = false; Changed(); } }
             } catch (Exception e) { Note = "Sync did not work (" + e.GetType().Name + ")."; Changed(); }
             wake.WaitOne(State != "in" ? -1 : local() == null ? 1000 : 300000);
         }
@@ -99,7 +105,7 @@ class Sync {
             if (!Str(j, "scope").Split(' ').Contains(Scope)) throw new Fail("Tally was not allowed to keep its data in your Drive. Sign in again and allow it.");
             Directory.CreateDirectory(home);
             File.WriteAllBytes(tokenFile, ProtectedData.Protect(Encoding.UTF8.GetBytes(r), null, DataProtectionScope.CurrentUser));
-            refresh = r; Keep(j); Others = new Device[0]; sent = ""; Last = default(DateTime); SaveCache("in"); result = "in";
+            refresh = r; Keep(j); Who = null; asked = default(DateTime); Others = new Device[0]; sent = ""; Last = default(DateTime); SaveCache("in"); result = "in";
         }
         catch (Fail f) { Note = f.Message; }
         catch (WebException) { Note = "Could not reach Google. Check the connection and try again."; }
@@ -137,7 +143,7 @@ class Sync {
     // Only this PC: revoking at Google can end the sign-in of the user's other PCs too.
     public void SignOut() { Forget(); State = "out"; Note = ""; wantOut = false; Changed(); }
     void Forget() {
-        refresh = access = null; sent = ""; Others = new Device[0]; Last = default(DateTime);
+        refresh = access = null; Who = null; sent = ""; Others = new Device[0]; Last = default(DateTime);
         File.Delete(tokenFile); File.Delete(cacheFile);
     }
 
@@ -152,7 +158,7 @@ class Sync {
         using (res) using (var s = res.GetResponseStream()) {
             var all = new MemoryStream(); var buffer = new byte[65536]; int n;
             while ((n = s.Read(buffer, 0, buffer.Length)) > 0) { all.Write(buffer, 0, n); if (all.Length > Most) throw new Fail("Google sent more than expected."); }
-            return new Reply { Status = (int)res.StatusCode, Body = Encoding.UTF8.GetString(all.ToArray()) };
+            return new Reply { Status = (int)res.StatusCode, Body = Encoding.UTF8.GetString(all.ToArray()), Bytes = all.ToArray() };
         }
     }
     Reply Post(string url, params string[] pairs) {
@@ -225,6 +231,7 @@ class Sync {
                 d.Modified = fileId + " " + modified; others[d.Id] = d;                // the newest file of a PC wins
             }
             Others = others.Values.OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (DateTime.UtcNow - asked > TimeSpan.FromDays(1)) Ask();
             Last = DateTime.Now; SaveCache("in");
             Note = newer ? "A PC runs a newer Tally. Update this one to include it." : "";
         }
@@ -232,6 +239,19 @@ class Sync {
         catch (WebException) { Note = "Offline. Other PCs are shown as last fetched."; }
         catch (IOException) { Note = "Offline. Other PCs are shown as last fetched."; }
         Changed();
+    }
+
+    // Name, address and picture of the signed-in account. The Drive permission Tally has already covers this. Without an answer sync goes on.
+    void Ask() {
+        try {
+            var u = Get(Parse(Drive("GET", "https://www.googleapis.com/drive/v3/about?fields=user(displayName%2CemailAddress%2CphotoLink)")), "user") as Json; if (u == null) return;
+            var who = new Account { Name = Clean(Str(u, "displayName"), 60), Email = Clean(Str(u, "emailAddress"), 100) };
+            Uri photo;                                                               // fetched without the sign-in, and only from Google
+            if (Uri.TryCreate(Regex.Replace(Str(u, "photoLink"), @"=s\d+$", "=s128"), UriKind.Absolute, out photo) && photo.Scheme == "https" && photo.Host.EndsWith(".googleusercontent.com")) {
+                var r = send("GET", photo.AbsoluteUri, null, null, null); if (r.Status == 200 && r.Bytes != null && r.Bytes.Length < 1 << 20) who.Photo = r.Bytes;
+            }
+            Who = who; asked = DateTime.UtcNow;
+        } catch (Fail) { } catch (WebException) { } catch (IOException) { }
     }
 
     // Kept with the PC's name: a copied folder gets its own id.
@@ -295,7 +315,7 @@ class Sync {
 
     void SaveCache(string state) {
         Directory.CreateDirectory(home);
-        var text = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new { again = state == "again", sent, last = Last.ToString("o"), devices = Others.Select(d => new[] { d.Modified, d.Text }).ToArray() });
+        var text = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new { again = state == "again", sent, last = Last.ToString("o"), name = Who == null ? "" : Who.Name, email = Who == null ? "" : Who.Email, photo = Who == null || Who.Photo == null ? "" : Convert.ToBase64String(Who.Photo), devices = Others.Select(d => new[] { d.Modified, d.Text }).ToArray() });
         File.WriteAllText(cacheFile + ".tmp", text);
         if (File.Exists(cacheFile)) File.Replace(cacheFile + ".tmp", cacheFile, null); else File.Move(cacheFile + ".tmp", cacheFile);
     }
@@ -305,12 +325,13 @@ class Sync {
             var j = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.DeserializeObject(File.ReadAllText(cacheFile)) as Json; if (j == null) return;
             if (Get(j, "again") as bool? == true) { State = "again"; Note = "Sign in again to keep adding up your PCs. This PC is still logging."; }
             sent = Str(j, "sent"); DateTime.TryParse(Str(j, "last"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out Last);
+            if (Str(j, "name") != "") Who = new Account { Name = Str(j, "name"), Email = Str(j, "email"), Photo = Str(j, "photo") == "" ? null : Convert.FromBase64String(Str(j, "photo")) };
             var all = new List<Device>();
             foreach (var e in (Get(j, "devices") as object[] ?? new object[0]).OfType<object[]>()) {
                 bool n; var d = e.Length == 2 && e[1] is string ? Read((string)e[1], out n) : null;
                 if (d != null) { d.Modified = e[0] as string; all.Add(d); }
             }
             Others = all.ToArray();
-        } catch (ArgumentException) { } catch (InvalidOperationException) { } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        } catch (ArgumentException) { } catch (FormatException) { } catch (InvalidOperationException) { } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 }
