@@ -4,8 +4,12 @@ Shows how many AI tokens Claude Code and Codex used on this PC, which models and
 they are worth in API credits. It keeps its own log, so deleted sessions stay counted.
 One small Windows program. Nothing goes online unless you choose "Sign in with Google" (see below), and the sign-ins of Claude Code and Codex are never read.
 
-**Download.** Get [Tally.exe](../../releases/latest/download/Tally.exe) and open it (Windows 10 or 11, 64-bit). The program is not signed, so Windows
-may warn about it the first time.
+**Install.** Get [TallySetup.exe](../../releases/latest/download/TallySetup.exe) and double-click it (Windows 10 or 11, 64-bit). It installs for your
+user without admin rights into `%LOCALAPPDATA%\Programs\Tally`, adds Start menu and desktop shortcuts and opens Tally. A newer setup updates it in
+place. Remove it in Windows Settings > Apps > Installed apps; your usage log stays. It does not turn on "Start with Windows".
+
+**Portable.** Or get just [Tally.exe](../../releases/latest/download/Tally.exe) and open it from any folder. Neither file is signed, so Windows may
+warn about it the first time.
 
 **Starts empty.** The download contains no usage. The first time you open it, Tally makes a new log on that PC, reads the Claude Code and Codex
 sessions still on it, and logs new usage from then on. A PC that never used either one shows 0. Each PC keeps its own log.
@@ -44,10 +48,11 @@ unpacker inside Windows (`archiveint.dll`); if one cannot be read, the window sa
 (share, tokens, worth) for whichever of those four you pick, then tokens by day. Dollar amounts are estimates from public API prices
 (table in `Log.cs`, December 23, 2026).
 
-**Build and test.** `build.cmd` uses the C# compiler inside Windows and writes `app\Tally.exe`.
+**Build and test.** `build.cmd` uses the C# compiler inside Windows and writes `app\Tally.exe` and `app\TallySetup.exe`.
 Sync is built in only if the file `google-client.txt` (not in this repository) lies beside it: line 1 the client id, line 2 the client secret of
 a Google Cloud "Desktop app" OAuth client with the Drive API enabled. `Tally.exe --check | more` runs the self-test on made-up files,
 `Tally.exe --once | more` reads once without a window (if Tally is already running, it only prints the saved numbers). `--tray` starts without a window. `TALLY_HOME` sets another log folder for tests,
 `TALLY_THEME=light` or `dark` overrides the theme.
 
-Files: `Log.cs` log and reader, `Sync.cs` Google sync, `Tally.cs` tray and window, `Tally.xaml` page, `Check.cs` self-test.
+Files: `Log.cs` log and reader, `Sync.cs` Google sync, `Tally.cs` tray and window, `Tally.xaml` page, `Setup.cs` installer, `Check.cs` self-test.
+`TALLY_SETUP_ROOT` makes the setup install into that folder and a test registry key instead, without asking.

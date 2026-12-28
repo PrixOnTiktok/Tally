@@ -36,7 +36,7 @@ static class App {
         if (a.Contains("--check")) return Check.Run();
         User = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         Home = Environment.GetEnvironmentVariable("TALLY_HOME") ?? Path.Combine(User, ".tally");
-        string name = "Tally-" + Home.ToLowerInvariant().Replace('\\', '/'); bool first;
+        string name = Setup.Name(Home); bool first;
         using (new Mutex(true, name, out first)) using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, name + "-show")) {
             bool once = a.Contains("--once");
             if (!first && !once) { show.Set(); return 0; }                           // already running: that one opens its window

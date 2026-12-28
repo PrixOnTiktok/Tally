@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using Microsoft.Win32;
 
 static class Check {
     static int failed;
@@ -111,6 +112,46 @@ static class Check {
         } finally { try { Directory.Delete(root, true); } catch (IOException) { } }
     }
 
+    // ---- the installer, into a temp folder and a registry key of its own ----
+
+    static void Installing() {
+        string root = Path.Combine(Path.GetTempPath(), "tally-check-" + Guid.NewGuid().ToString("N")), key = @"Software\TallyTest\check-" + Guid.NewGuid().ToString("N");
+        var p = new Setup.Places { Dir = root + @"\Programs\Tally", StartMenu = root + @"\StartMenu", Desktop = root + @"\Desktop", Home = root + @"\home", Entry = key + @"\entry", RunKey = key };
+        string self = root + @"\download\TallySetup.exe", portable = p.Desktop + @"\Tally.exe", link = p.Desktop + @"\Tally.lnk";
+        Func<string, Stream> payload = s => new MemoryStream(Encoding.ASCII.GetBytes(s));
+        try {
+            foreach (var d in new[] { p.Home, p.Desktop, root + @"\download" }) Directory.CreateDirectory(d);
+            File.WriteAllText(self, "setup"); File.WriteAllText(p.Home + @"\usage.jsonl", "log"); File.WriteAllText(portable, "my own");
+            Setup.Shortcut(link, portable);                                           // a shortcut the user made himself
+            Setup.Install(p, payload("one"), self);
+            Is("install: program and Start menu shortcut", File.ReadAllText(p.Exe) + " " + Setup.Target(p.Shortcuts[0]).Equals(p.Exe, StringComparison.OrdinalIgnoreCase), "one True");
+            Is("someone else's desktop program and shortcut stay", File.ReadAllText(portable) + " " + Setup.Target(link).Equals(portable, StringComparison.OrdinalIgnoreCase), "my own True");
+            File.Delete(link); Setup.Install(p, payload("two"), self);
+            Is("a newer setup updates in place", File.ReadAllText(p.Exe) + " " + Setup.Target(link).Equals(p.Exe, StringComparison.OrdinalIgnoreCase), "two True");
+            using (var k = Registry.CurrentUser.OpenSubKey(p.Entry)) Is("listed in installed apps", k.GetValue("UninstallString"), "\"" + p.Uninstaller + "\" /uninstall");
+
+            using (var k = Registry.CurrentUser.CreateSubKey(key)) k.SetValue("Tally", "\"" + portable + "\" --tray");
+            Setup.Uninstall(p, self);
+            using (var k = Registry.CurrentUser.OpenSubKey(key)) Is("uninstall keeps another copy's start entry", k.GetValue("Tally") != null, true);
+            Is("uninstall removes program, shortcuts and entry", Directory.Exists(p.Dir) + " " + File.Exists(p.Shortcuts[0]) + File.Exists(link) + " " + (Registry.CurrentUser.OpenSubKey(p.Entry) != null), "False FalseFalse False");
+            Is("and keeps the log and the desktop program", File.ReadAllText(p.Home + @"\usage.jsonl") + " " + File.ReadAllText(portable), "log my own");
+            Setup.Install(p, payload("three"), self);
+            using (var k = Registry.CurrentUser.CreateSubKey(key)) k.SetValue("Tally", "\"" + p.Exe + "\" --tray");
+            Setup.Uninstall(p, self);
+            using (var k = Registry.CurrentUser.OpenSubKey(key)) Is("uninstall removes its own start entry", k.GetValue("Tally") == null, true);
+
+            using (new Mutex(false, Setup.Name(p.Home))) Is("a running Tally without the quit signal is not replaced", Setup.Stop(p.Home, 200), false);
+            var running = new Mutex(false, Setup.Name(p.Home));
+            using (var quit = new EventWaitHandle(false, EventResetMode.AutoReset, Setup.Name(p.Home) + "-quit")) {
+                var tally = new Thread(() => { quit.WaitOne(5000); running.Dispose(); }); tally.Start();
+                Is("a running Tally is asked to quit", Setup.Stop(p.Home, 5000), true); tally.Join();
+            }
+        } finally {
+            Registry.CurrentUser.DeleteSubKeyTree(key, false);
+            try { Directory.Delete(root, true); } catch (IOException) { }
+        }
+    }
+
     public static int Run() {
         string root = Path.Combine(Path.GetTempPath(), "tally-check-" + Guid.NewGuid().ToString("N")), home = root + @"\home", user = root + @"\user", cache = root + @"\cache";
         string log = home + @"\usage.jsonl", state = home + @"\state.json", dir = user + @"\.claude\projects\p", a = dir + @"\a.jsonl", codex = user + @"\.codex\sessions\2026";
@@ -196,6 +237,7 @@ static class Check {
         } catch (Exception x) { failed++; Console.WriteLine("FAIL  " + x); }
         finally { try { Directory.Delete(L(root), true); } catch (IOException) { } }
         try { Syncing(); } catch (Exception x) { failed++; Console.WriteLine("FAIL  " + x); }
+        try { Installing(); } catch (Exception x) { failed++; Console.WriteLine("FAIL  " + x); }
         Console.WriteLine(failed == 0 ? "All good." : failed + " failed."); return failed == 0 ? 0 : 1;
     }
 }
