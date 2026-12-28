@@ -134,13 +134,8 @@ class Sync {
         throw new Fail(cancel ? "Sign-in was canceled." : "Sign-in took too long. Try again.");
     }
 
-    public void SignOut() {
-        var token = refresh; Forget(); State = "out"; Note = ""; wantOut = false; Changed();
-        if (token == null) return;
-        try { if (send("POST", "https://oauth2.googleapis.com/revoke", null, "application/x-www-form-urlencoded", Encoding.ASCII.GetBytes(Form("token", token))).Status == 200) return; }
-        catch (WebException) { }
-        Note = "Signed out here. Google could not be told: you can remove Tally at myaccount.google.com/connections."; Changed();
-    }
+    // Only this PC: revoking at Google can end the sign-in of the user's other PCs too.
+    public void SignOut() { Forget(); State = "out"; Note = ""; wantOut = false; Changed(); }
     void Forget() {
         refresh = access = null; sent = ""; Others = new Device[0]; Last = default(DateTime);
         File.Delete(tokenFile); File.Delete(cacheFile);

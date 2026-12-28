@@ -31,13 +31,12 @@ static class Check {
 
     class Cloud {
         public readonly List<string[]> Files = new List<string[]>();                // id, name, modified, content
-        public int Writes, Requests; public bool Offline, Expired; public string Uploaded = "", Revoked = ""; int clock;
+        public int Writes, Requests; public bool Offline, Expired; public string Uploaded = ""; int clock;
         public void Put(string name, string content) { Files.Add(new[] { "f" + clock, name, (++clock).ToString("000000"), content }); }
         static Reply R(string body, int status = 200) { return new Reply { Status = status, Body = body }; }
         public Reply Send(string method, string url, string token, string type, byte[] body) {
             Requests++; if (Offline) throw new WebException("offline");
             var text = body == null ? "" : Encoding.UTF8.GetString(body);
-            if (url.EndsWith("/revoke")) { Revoked = text; return R("{}"); }
             if (url.EndsWith("/token")) return Expired ? R("{\"error\":\"invalid_grant\"}", 400) : R("{\"access_token\":\"made-up-access\",\"expires_in\":3600,\"refresh_token\":\"made-up-refresh-token\",\"scope\":\"https://www.googleapis.com/auth/drive.appdata\"}");
             if (token != "made-up-access") return R("", 401);
             if (method == "POST") { Writes++; Uploaded = text; int a = text.IndexOf("{\"version\""); Put(Regex.Match(text, "tally-[0-9a-f]+\\.json").Value, text.Substring(a, text.LastIndexOf("\r\n--") - a)); return R("{}"); }
@@ -101,8 +100,8 @@ static class Check {
             Is("invalid_grant: sign in again, only this PC shown", old.State + " " + Total(old, one) + " " + File.Exists(Path.Combine(root, @"a\google-token.bin")), "again 200 False");
             Is("and that is remembered", make("a", "PC-A", () => one).State, "again");
             Is("no token in the error text", old.Note.Contains("made-up"), false);
-            cloud.Expired = false; b.SignOut();
-            Is("sign out revokes and removes token and other PCs", b.State + " " + cloud.Revoked + " " + Total(b, two) + " " + Directory.GetFiles(Path.Combine(root, "b")).Length, "out token=made-up-refresh-token 20 1");
+            cloud.Expired = false; int asked = cloud.Requests; b.SignOut();
+            Is("sign out removes token and other PCs here and asks Google nothing", b.State + " " + (cloud.Requests - asked) + " " + Total(b, two) + " " + Directory.GetFiles(Path.Combine(root, "b")).Length, "out 0 20 1");
             var id = File.ReadAllLines(Path.Combine(root, @"b\device.txt"))[1]; var moved = make("b", "PC-C", () => two); moved.SignIn(); moved.Cycle();
             Is("a folder copied to another PC gets its own id", File.ReadAllLines(Path.Combine(root, @"b\device.txt"))[1] != id, true);
 

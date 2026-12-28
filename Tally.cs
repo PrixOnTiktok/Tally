@@ -21,7 +21,7 @@ using Forms = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Tally")]
 [assembly: System.Reflection.AssemblyProduct("Tally")]
-[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.0.0")]
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]    // without it, paths of 260 characters and more are skipped silently
 
@@ -189,7 +189,7 @@ class Screen {
             : note != "" ? note : "Uploads daily totals (day, model, folder, tokens, answers, cost) and this PC's name to a hidden app folder in your Google Drive, never prompts or answers.";
         if (!signedIn) pick = "all"; else if (pick != "all" && pick != "this" && !others.Any(d => d.Id == pick)) pick = "all";
         Get<UIElement>("PickerBox").Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
-        var choices = new[] { new[] { "all", "All PCs", "" }, new[] { "this", "This PC", "" } }.Concat(others.Select(d => new[] { d.Id, d.Name, "synced " + When(d.Updated) })).ToList();
+        var choices = new[] { new[] { "all", "All PCs", "" }, new[] { "this", "This PC", "" } }.Concat(others.Select(d => new[] { d.Id, d.Name, "updated " + When(d.Updated) })).ToList();
         string drawn = string.Join("\n", choices.Select(c => string.Join("|", c)));
         if (drawn == picks) return;                                                  // keeps keyboard focus
         picks = drawn; var panel = Get<Panel>("Picker"); panel.Children.Clear();

@@ -25,8 +25,8 @@ The button is only there in a program built with a Google client id (see Build).
   themselves are uploaded as they are. Never prompts, answers, session ids or log lines.
 - *Where:* the hidden app data folder of your own Google Drive. Tally asks only for that folder and cannot see your files.
 - *When:* after the first read is complete, then every 5 minutes while Tally runs, only if the totals changed. Signed out, Tally makes no network request.
-- *Sign out:* "Sign out" cancels Tally's access, deletes the saved sign-in and the other PCs' numbers from this PC. Google may then ask your other PCs
-  to sign in again. This PC's file stays in your Drive.
+- *Sign out:* "Sign out" deletes the saved sign-in and the other PCs' numbers from this PC only; your other PCs stay signed in. This PC's file stays in
+  your Drive. To cancel Tally's access everywhere, remove it at myaccount.google.com/connections.
 - *Delete the synced data:* sign out on every PC, then on drive.google.com open Settings > Manage apps, and on Tally's line pick
   Options > "Delete hidden app data". A PC that is still signed in would upload its file again.
 - *Counted twice:* each PC must have its own log. If you copy the `.tally` folder to another PC, that history counts on both. The same happens
