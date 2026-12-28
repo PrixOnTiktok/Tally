@@ -1,0 +1,5 @@
+app/
+pictures/
+test-data/
+*.log
+old version/
